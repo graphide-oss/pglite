@@ -5,8 +5,6 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  pull-requests: write
-  issues: write
   contents: read
 
 on:
@@ -15,13 +13,13 @@ on:
       message:
         description: 'Build PGLite packages'
   push:
-    branches: ['main']
+    branches: ['main', 'graphide-ci']
   pull_request:
 
 jobs:
   stylecheck:
     name: Stylecheck
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-8
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5
@@ -34,34 +32,27 @@ jobs:
       - name: Stylecheck packages
         run: pnpm -r stylecheck
 
-  build-all:
-    name: Install, build all and test as described in README
-    runs-on: blacksmith-32vcpu-ubuntu-2204
+  build-artifacts:
+    name: Build WASM and TS artifacts
+    runs-on: graphide-linux-x64-16
     env:
       BUILD_CONFIG_FILE: postgres-pglite/.buildconfig
       TZ: UTC
-
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: recursive
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: pnpm
       - name: Install
-        working-directory: ${{ github.workspace }}
-        run: pnpm install
-
+        run: pnpm install --frozen-lockfile
       - name: Get postgres-pglite submodule hash
         id: postgres-pglite-commit-id
         run: echo "hash=$(git rev-parse HEAD:postgres-pglite)" >> "$GITHUB_OUTPUT"
-
       - name: Get PGlite version
         id: pglite-version
         run: echo "version=$(pnpm -s pglite:version)" >> "$GITHUB_OUTPUT"
-
       - name: Cache WASM build artifacts
         id: postgres-pglite-cache
         uses: actions/cache@v5
@@ -71,447 +62,227 @@ jobs:
             packages/pglite-tools/release
             packages/pglite-extensions/pglite-*/release
           key: wasm-build-${{ steps.postgres-pglite-commit-id.outputs.hash }}-pglite-${{ steps.pglite-version.outputs.version }}
-
-      - name: Build all if necessary
+      - name: Checkout submodule and build all on WASM cache miss
         if: steps.postgres-pglite-cache.outputs.cache-hit != 'true'
-        working-directory: ${{ github.workspace }}
         env:
           PGSRC: ${{ github.workspace }}/postgres-pglite
-        run: pnpm build:all
-
-      - name: Build TS only packages if postgres-pglite artifacts already available
+        run: |
+          git submodule update --init --recursive --depth 1
+          pnpm build:all
+      - name: Build TS packages on WASM cache hit
         if: steps.postgres-pglite-cache.outputs.cache-hit == 'true'
-        working-directory: ${{ github.workspace }}
         run: pnpm ts:build
-
-      - name: Check package exports
-        working-directory: ${{ github.workspace }}
-        run: pnpm check:exports
-
-      - name: Upload PGlite Interim to Github artifacts
-        id: upload-pglite-interim-build-files
-        uses: actions/upload-artifact@v7
-        with:
-          name: pglite-interim-build-files-node-v22.x
-          path: ./packages/pglite/release/**
-          retention-days: 30
-
-      - name: Upload pglite-tools build artifacts to Github artifacts
-        id: upload-pglite-tools-release-files
-        uses: actions/upload-artifact@v7
-        with:
-          name: pglite-tools-release-files-node-v22.x
-          path: ./packages/pglite-tools/release/**
-          retention-days: 30
-
-      - name: Upload pglite-tools distribution artifact
-        id: upload-pglite-tools-dist
-        uses: actions/upload-artifact@v7
-        with:
-          name: pglite-tools-dist-node-v22.x
-          path: ./packages/pglite-tools/dist/**
-
-      - name: Upload pglite-extensions build artifacts to Github artifacts
-        id: upload-pglite-extensions-release-files
-        uses: actions/upload-artifact@v7
-        with:
-          name: pglite-extensions-release-files-node-v22.x
-          path: ./packages/pglite-extensions/pglite-*/release/**
-          retention-days: 30
-
-      - name: Upload pglite-extensions dist files folder as artifact
-        id: upload-pglite-extensions-dist
-        uses: actions/upload-artifact@v7
-        with:
-          name: pglite-extensions-dist-files-node-v22.x
-          path: ./packages/pglite-extensions/pglite-*/dist/**        
-
-      - name: Typecheck pglite
-        working-directory: ${{ github.workspace }}/packages/pglite
-        run: pnpm typecheck
-      
-      - name: Test pglite
-        working-directory: ${{ github.workspace }}/packages/pglite
-        run: pnpm test
-
-  build-and-test-pglite:
-    name: Build and Test packages/pglite
-    runs-on: blacksmith-32vcpu-ubuntu-2204
-    strategy:
-      matrix:
-        node: [22.x, 23.x, 24.x, 25.x, 26.x]
-      fail-fast: false # allow the build to continue even if some tests fail
-    defaults:
-      run:
-        working-directory: ./packages/pglite
-    needs: [build-all]
-    steps:
-
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ matrix.node }}
-          cache: pnpm
-
-      - uses: denoland/setup-deno@v2
-        with:
-          deno-version: vx.x.x
-
-      - name: Download PGlite WASM build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-interim-build-files-node-v22.x
-          path: ./packages/pglite/release
-
-      - name: Download pglite-tools WASM build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-tools-release-files-node-v22.x
-          path: ./packages/pglite-tools/release
-
-      - name: Download pglite-extensions dist files
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-extensions-dist-files-node-v22.x
-          path: ./packages/pglite-extensions/
-
-      - name: Install dependencies
+      - name: Bundle build artifacts
         run: |
-          pnpm install --frozen-lockfile
-          pnpm exec playwright install --with-deps
-
-      - name: Build dependencies
-        run: pnpm --filter "pglite^..." build
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Build
-        run: pnpm build
-
-      - name: Test web integrations
-        # retry on failure as web tests can be flaky
-        env:
-          TEST_TIMEOUT: 30000
-        run: |
-          pnpm test:web || pnpm test:web || pnpm test:web
-
-      - name: Test Deno
-        run: pnpm test:deno
-
-      - name: Pack pglite for distribution
-        run: pnpm pack
-
-      - name: Upload PGlite distribution artifact
-        id: upload-pglite-dist
+          tar -cf /tmp/pglite-build-artifacts.tar \
+            packages/pglite/release \
+            packages/pglite/dist \
+            packages/pglite-tools/release \
+            packages/pglite-tools/dist \
+            packages/pglite-extensions/pglite-*/release \
+            packages/pglite-extensions/pglite-*/dist
+      - name: Upload combined build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: pglite-dist-node-v${{ matrix.node }}
-          path: ./packages/pglite/dist/*
+          name: pglite-build-artifacts
+          path: /tmp/pglite-build-artifacts.tar
+          retention-days: 1
 
-      - name: Upload PGlite package artifact
-        id: upload-pglite-package
-        uses: actions/upload-artifact@v7
-        with:
-          name: pglite-package-node-v${{ matrix.node }}
-          path: ./packages/pglite/electric-sql-pglite-*.tgz
-          retention-days: 30
-
-      - name: Find Comment
-        uses: peter-evans/find-comment@v4
-        id: fc
-        if: github.event_name == 'pull_request'
-        with:
-          issue-number: ${{ github.event.pull_request.number }}
-          comment-author: 'github-actions[bot]'
-          body-includes: '- PGlite with node'
-
-      - name: Create or update build outputs comment
-        uses: peter-evans/create-or-update-comment@v5
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        continue-on-error: true
-        with:
-          comment-id: ${{ steps.fc.outputs.comment-id }}
-          issue-number: ${{ github.event.pull_request.number }}
-          body: |
-            - PGlite with node v${{ matrix.node }}: ${{ steps.upload-pglite-package.outputs.artifact-url }}
-          edit-mode: append
-
-      - name: Pack pglite-icu-full for distribution
-        working-directory: ./packages/pglite-icu-full
-        run: pnpm build && pnpm pack
-
-      - name: Upload pglite-icu-full distribution artifact
-        id: upload-pglite-icu-full
-        uses: actions/upload-artifact@v7
-        with:
-          name: pglite-icu-full-node-v${{ matrix.node }}
-          path: ./packages/pglite-icu-full/electric-sql-pglite-icu-full-*.tgz
-
-  build-and-test-pglite-dependents:
-    name: Build and Test packages dependent on PGlite
-    runs-on: blacksmith-32vcpu-ubuntu-2204
-    strategy:
-      matrix:
-        node: [22.x, 23.x, 24.x, 25.x, 26.x]
-      fail-fast: false # allow the build to continue even if some tests fail
-    needs: [build-and-test-pglite]
+  test-pglite-readme:
+    name: Check exports, typecheck and test pglite
+    needs: [build-artifacts]
+    runs-on: graphide-linux-x64-16
+    env:
+      TZ: UTC
     steps:
       - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ matrix.node }}
-          cache: pnpm
-
-      - name: Download PGlite build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-dist-node-v${{ matrix.node }}
-          path: ./packages/pglite/dist/
-
-      - name: Download pglite-tools WASM build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-tools-release-files-node-v22.x
-          path: ./packages/pglite-tools/release/
-
-      - name: Download pglite-extensions build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-extensions-release-files-node-v22.x
-          path: ./packages/pglite-extensions
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build pglite-utils
-        run: pnpm --filter "@electric-sql/pglite-utils" build
-
-      - name: Build pg-protocol
-        run: pnpm --filter "@electric-sql/pg-protocol" build
-
-      - name: Build packages
-        run: pnpm --filter="...^pglite" build
-
-      - name: Typecheck packages
-        run: pnpm --filter="...^pglite" typecheck
-
-      - name: Test packages
-        run: pnpm --filter="...^pglite" test
-
-  publish-website-with-demos:
-    name: Publish website with demos
-    runs-on: blacksmith-4vcpu-ubuntu-2204
-    needs: [build-and-test-pglite, build-and-test-pglite-dependents]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          submodules: true
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: pnpm
-
-      - name: Download PGlite build artifacts
+      - name: Download combined build artifacts
         uses: actions/download-artifact@v8
         with:
-          name: pglite-dist-node-v22.x
-          path: ./packages/pglite/dist/
-
-      - name: Download PGlite WASM build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-interim-build-files-node-v22.x
-          path: ./packages/pglite/release
-
-      - name: Download pglite-tools WASM build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-tools-release-files-node-v22.x
-          path: ./packages/pglite-tools/release
-
-      - name: Download pglite-extensions build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-extensions-release-files-node-v22.x
-          path: ./packages/pglite-extensions/
-
-      - name: Download pglite-extensions dist artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-extensions-dist-files-node-v22.x
-          path: ./packages/pglite-extensions/
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build REPL and benchmark packages needed for examples
-        run: pnpm --filter "@electric-sql/pglite-react" --filter "@electric-sql/pglite-repl" --filter "benchmark"  build
-
-      - name: Download PGlite web build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-interim-build-files-node-v22.x
-          path: /tmp/web
-
-      - name: Download pglite-tools dist artifacts to tmp
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-tools-dist-node-v22.x
-          path: /tmp/pglite-tools
-
-      - name: Build demo site
-        env:
-          PGSRC: ${{ github.workspace }}/postgres-pglite
-          POSTGRES_PGLITE_OUT: ${{ github.workspace }}/packages/pglite/release
-          PGLITE: ${{ github.workspace }}/packages/pglite
-        working-directory: ${{ github.workspace }}
+          name: pglite-build-artifacts
+          path: /tmp
+      - name: Extract build artifacts and install dependencies
         run: |
-            mkdir -p /tmp/web/examples/ /tmp/web/dist /tmp/web/benchmark
-            cp -r ${PGLITE}/dist/* /tmp/web/dist/
-            cp -r ${PGLITE}/examples/* /tmp/web/examples/
-            cp -r ${{ github.workspace }}/packages/benchmark/dist/* /tmp/web/benchmark/
-            rm -rf /tmp/web/examples/pglite-tools
-            cp -r /tmp/pglite-tools /tmp/web/examples/
-
-      - name: Build docs
-        working-directory: ./docs
+          tar -xf /tmp/pglite-build-artifacts.tar
+          pnpm install --frozen-lockfile
+      - name: Check package exports, typecheck, and test pglite
         run: |
-          pnpm run docs:build
-          cp -r ./.vitepress/dist/* /tmp/web/
+          set -euo pipefail
+          pnpm check:exports &
+          P1=$!
+          (cd packages/pglite && pnpm typecheck) &
+          P2=$!
+          (cd packages/pglite && pnpm test) &
+          P3=$!
+          wait $P1 && wait $P2 && wait $P3
 
-      - name: Upload Demos to Github artifacts
-        id: upload-demos
-        uses: actions/upload-artifact@v7
-        with:
-          name: pglite-demos
-          path: /tmp/web/**
-          retention-days: 30
-
-      - name: Find Comment
-        uses: peter-evans/find-comment@v4
-        id: fc
-        if: github.event_name == 'pull_request'
-        with:
-          issue-number: ${{ github.event.pull_request.number }}
-          comment-author: 'github-actions[bot]'
-          body-includes: "- Demos:"
-
-      - name: Create or update build outputs comment
-        uses: peter-evans/create-or-update-comment@v5
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        continue-on-error: true
-        with:
-          comment-id: ${{ steps.fc.outputs.comment-id }}
-          issue-number: ${{ github.event.pull_request.number }}
-          body: |
-            - Demos: ${{ steps.upload-demos.outputs.artifact-url }}
-          edit-mode: append
-
-      - name: Get artifacts sizes
-        id: artifact_size
-        shell: bash
-        env:
-          PGSRC: ${{ github.workspace }}/postgres-pglite
-          POSTGRES_PGLITE_OUT: ${{ github.workspace }}/packages/pglite/release
-          PGLITE: ${{ github.workspace }}/packages/pglite
-        run: |
-          size_pglite_wasm=$(ls -lh -- $POSTGRES_PGLITE_OUT/pglite.wasm | awk 'NR == 1 {print $5}')
-          size_pglite_data=$(ls -lh -- $POSTGRES_PGLITE_OUT/pglite.data | awk 'NR == 1 {print $5}')
-          size_pglite_js=$(ls -lh -- $POSTGRES_PGLITE_OUT/pglite.js | awk 'NR == 1 {print $5}')
-          size_initdb_wasm=$(ls -lh -- $POSTGRES_PGLITE_OUT/initdb.wasm | awk 'NR == 1 {print $5}')
-          size_initdb_js=$(ls -lh -- $POSTGRES_PGLITE_OUT/initdb.js | awk 'NR == 1 {print $5}')
-          echo "size_pglite_wasm=$size_pglite_wasm" >> "$GITHUB_OUTPUT"
-          echo "size_pglite_data=$size_pglite_data" >> "$GITHUB_OUTPUT"
-          echo "size_pglite_js=$size_pglite_js" >> "$GITHUB_OUTPUT"
-          echo "size_initdb_wasm=$size_initdb_wasm" >> "$GITHUB_OUTPUT"
-          echo "size_initdb_js=$size_initdb_js" >> "$GITHUB_OUTPUT"
-
-      - name: Find Comment for artifacts sizes
-        uses: peter-evans/find-comment@v4
-        id: sizes
-        if: github.event_name == 'pull_request'
-        with:
-          issue-number: ${{ github.event.pull_request.number }}
-          comment-author: 'github-actions[bot]'
-          body-includes: "- Artifacts sizes:"
-
-      - name: Create or update build sizes comment
-        uses: peter-evans/create-or-update-comment@v5
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        continue-on-error: true
-        with:
-          comment-id: ${{ steps.sizes.outputs.comment-id }}
-          issue-number: ${{ github.event.pull_request.number }}
-          body: |
-            - Artifacts sizes: 
-              pglite.wasm: ${{ steps.artifact_size.outputs.size_pglite_wasm }}
-              pglite.data: ${{ steps.artifact_size.outputs.size_pglite_data }}
-              pglite.js: ${{ steps.artifact_size.outputs.size_pglite_js }}
-              initdb.wasm: ${{ steps.artifact_size.outputs.size_initdb_wasm }}
-              initdb.js: ${{ steps.artifact_size.outputs.size_initdb_js }}
-          edit-mode: append
-
-      - name: Deploy website to Netlify
-        uses: nwtgck/actions-netlify@v4.0
-        with:
-          publish-dir: '/tmp/web'
-          production-branch: master
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          deploy-message: 'Deploy PR${{ github.event.pull_request.id }}: ${{ github.event.pull_request.title }}'
-        env:
-          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
-          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
-        timeout-minutes: 1
-
-  changesets-release:
-    if: github.event_name == 'push'
-    permissions:
-      id-token: write # Required for npm trusted publishing (OIDC)
-      contents: write # to create release (changesets/action)
-      issues: write # to post issue comments (changesets/action)
-      pull-requests: write # to create pull request (changesets/action)
-    name: Make a PR or publish
-    runs-on: ubuntu-22.04
-    needs: [build-all]
+  build-and-test-pglite:
+    name: Build and Test packages/pglite
+    runs-on: graphide-linux-x64-16
+    strategy:
+      matrix:
+        node: [22.x, 23.x, 24.x, 25.x, 26.x]
+      fail-fast: false
+    defaults:
+      run:
+        working-directory: ./packages/pglite
+    needs: [build-artifacts]
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: 24  # Required for npm trusted publishing (npm 11.5.1+)
+          node-version: ${{ matrix.node }}
           cache: pnpm
-
-      - name: Download PGlite WASM build artifacts
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: vx.x.x
+      - name: Download combined build artifacts
         uses: actions/download-artifact@v8
         with:
-          name: pglite-interim-build-files-node-v22.x
-          path: ./packages/pglite/release
-
-      - name: Download pglite-tools build artifacts
-        uses: actions/download-artifact@v8
+          name: pglite-build-artifacts
+          path: /tmp
+      - name: Extract build artifacts
+        working-directory: ${{ github.workspace }}
+        run: tar -xf /tmp/pglite-build-artifacts.tar
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@v5
         with:
-          name: pglite-tools-release-files-node-v22.x
-          path: ./packages/pglite-tools/release/
-
-      - name: Download pglite-extensions build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: pglite-extensions-release-files-node-v22.x
-          path: ./packages/pglite-extensions/
-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter "./packages/**" build
-      - name: Create Release Pull Request or Publish
-        id: changesets
-        uses: changesets/action@v1
-        with:
-          version: pnpm ci:version
-          publish: pnpm ci:publish
-          title: 'chore: publish new package versions'
+          path: ~/.cache/ms-playwright
+          key: playwright-pglite-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: playwright-pglite-
+      - name: Install dependencies and Playwright
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            pnpm exec playwright install --with-deps
+          else
+            pnpm exec playwright install-deps
+          fi
+      - name: Build dependencies, typecheck, and build
+        run: |
+          pnpm --filter "pglite^..." build
+          pnpm typecheck
+          pnpm build
+      - name: Test web integrations (chromium, firefox, webkit) and Deno in parallel
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEST_TIMEOUT: 30000
+        run: |
+          set -euo pipefail
+          pnpm test:clean
+          npx http-server --port 3334 ./ >/tmp/http-server.log 2>&1 &
+          HTTP_PID=$!
+          trap 'kill $HTTP_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3334/tests/targets/web/blank.html >/dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          run_browser() {
+            local pattern="$1"
+            npx vitest --fileParallelism false $pattern || npx vitest --fileParallelism false $pattern || npx vitest --fileParallelism false $pattern
+          }
+
+          run_browser "tests/targets/web/chromium-*.test.web.*" &
+          P1=$!
+          run_browser "tests/targets/web/firefox-*.test.web.*" &
+          P2=$!
+          run_browser "tests/targets/web/webkit-*.test.web.*" &
+          P3=$!
+          pnpm test:deno &
+          P4=$!
+
+          FAIL=0
+          wait $P1 || FAIL=1
+          wait $P2 || FAIL=1
+          wait $P3 || FAIL=1
+          wait $P4 || FAIL=1
+          exit $FAIL
+      - name: Pack pglite and pglite-icu-full for distribution
+        run: |
+          pnpm pack
+          (cd ../pglite-icu-full && pnpm build && pnpm pack)
+
+  build-and-test-pglite-dependents:
+    name: Build and Test packages dependent on PGlite
+    runs-on: graphide-linux-x64-16
+    strategy:
+      matrix:
+        node: [22.x, 23.x, 24.x, 25.x, 26.x]
+      fail-fast: false
+    needs: [build-artifacts]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - name: Download combined build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: pglite-build-artifacts
+          path: /tmp
+      - name: Extract build artifacts and install dependencies
+        run: |
+          tar -xf /tmp/pglite-build-artifacts.tar
+          pnpm install --frozen-lockfile
+      - name: Build pglite-utils, pg-protocol, pglite, and dependent packages
+        run: |
+          pnpm --filter "@electric-sql/pglite-utils" build
+          pnpm --filter "@electric-sql/pg-protocol" build
+          pnpm --filter "@electric-sql/pglite" build
+          pnpm --filter="...^pglite" build
+      - name: Typecheck and test dependent packages
+        run: |
+          set -euo pipefail
+          pnpm --filter="...^pglite" typecheck &
+          P1=$!
+          pnpm --filter="...^pglite" test &
+          P2=$!
+          wait $P1 && wait $P2
+
+  build-website-with-demos:
+    name: Build website with demos
+    runs-on: graphide-linux-x64-8
+    needs: [build-artifacts]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Download combined build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: pglite-build-artifacts
+          path: /tmp
+      - name: Extract build artifacts and install dependencies
+        run: |
+          tar -xf /tmp/pglite-build-artifacts.tar
+          pnpm install --frozen-lockfile
+      - name: Build REPL, benchmark, demo site, and docs
+        env:
+          POSTGRES_PGLITE_OUT: ${{ github.workspace }}/packages/pglite/release
+          PGLITE: ${{ github.workspace }}/packages/pglite
+        run: |
+          pnpm --filter "@electric-sql/pglite-react" --filter "@electric-sql/pglite-repl" --filter "benchmark" build
+          mkdir -p /tmp/web/examples/ /tmp/web/dist /tmp/web/benchmark
+          cp -r ${POSTGRES_PGLITE_OUT}/* /tmp/web/
+          cp -r ${PGLITE}/dist/* /tmp/web/dist/
+          cp -r ${PGLITE}/examples/* /tmp/web/examples/
+          cp -r ${{ github.workspace }}/packages/benchmark/dist/* /tmp/web/benchmark/
+          rm -rf /tmp/web/examples/pglite-tools
+          cp -r ${{ github.workspace }}/packages/pglite-tools/dist /tmp/web/examples/pglite-tools
+          (cd docs && pnpm run docs:build && cp -r ./.vitepress/dist/* /tmp/web/)
+          ls -lh "$POSTGRES_PGLITE_OUT"/pglite.wasm "$POSTGRES_PGLITE_OUT"/pglite.data "$POSTGRES_PGLITE_OUT"/pglite.js "$POSTGRES_PGLITE_OUT"/initdb.wasm "$POSTGRES_PGLITE_OUT"/initdb.js
