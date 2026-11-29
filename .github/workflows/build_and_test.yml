@@ -80,6 +80,7 @@ jobs:
             packages/pglite-tools/release \
             packages/pglite-extensions/pglite-*/release \
             packages/*/dist \
+            packages/pglite-repl/dist-webcomponent \
             packages/pglite-extensions/pglite-*/dist
       - name: Upload combined build artifacts
         uses: actions/upload-artifact@v7
@@ -245,11 +246,8 @@ jobs:
       - name: Typecheck and test dependent packages
         run: |
           set -euo pipefail
-          pnpm --filter="...^pglite" typecheck &
-          P1=$!
-          pnpm --filter="...^pglite" test &
-          P2=$!
-          wait $P1 && wait $P2
+          pnpm --filter="...^pglite" typecheck
+          pnpm --filter="...^pglite" test
 
   build-website-with-demos:
     name: Build website with demos
