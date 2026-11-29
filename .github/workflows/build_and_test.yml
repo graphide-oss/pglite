@@ -67,6 +67,7 @@ jobs:
         env:
           PGSRC: ${{ github.workspace }}/postgres-pglite
         run: |
+          git config submodule.postgres-pglite.url https://github.com/electric-sql/postgres-pglite.git
           git submodule update --init --recursive --depth 1
           pnpm build:all
       - name: Build TS packages on WASM cache hit
